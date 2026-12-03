@@ -1,8 +1,85 @@
+#!/bin/bash
+#
+
+# Source the config with the credentials
+. /etc/qgm_check_unifi.conf
+
+# Source the ubiquiti API functions
+. /usr/local/lib/qgm_check_unifi/unifi_api
+
+getValue() {
+	SERIAL=$1
+	QUERY=$2
+
+	local VALUE=$(jq -r --arg serial "$SERIAL" \
+		'.data[]? | select(.serial == $serial) | '"$QUERY" \
+		"$TEMPSTATS" 2>/dev/null)
+	echo "$VALUE"
+}
+
+# create temp file
+TEMPSTATS=/tmp/cuc_$$
+rm -f $TEMPSTATS
+touch $TEMPSTATS
+chmod 600 $TEMPSTATS
+
+# get infos from unifi controller
+unifi_requires
+
+if ! unifi_login; then
+    echo "3 unifi_login - Login fehlgeschlagen oder kein CSRF-Token erhalten"
+    rm -f $TEMPSTATS
+    exit 1
+fi
+
+unifi_list_devices > $TEMPSTATS
+unifi_logout > /dev/null 2>&1
+
+# Sicherstellen, dass .data ein Array ist und nur echte Seriennummern iterieren
+SERIALS=$(jq -r '.data // [] | .[] | select(.serial != null) | .serial' $TEMPSTATS 2>/dev/null)
+
+if [ -z "$SERIALS" ]; then
+    echo "3 unifi_devices - Keine Geräte gefunden oder API-Antwort ungültig"
+    rm -f $TEMPSTATS
+    exit 1
+fi
+
+# iterate over the acquired serials
+for S in $SERIALS; do
+    DEVICE_NAME=$(getValue $S .name | sed -e 's/"//g')
+    DEVICE_IP=$(getValue $S .connect_request_ip | sed -e 's/"//g')
+    DEVICE_TYPE=$(getValue $S .type | sed -e 's/"//g')
+    CHECK_NAME=${DEVICE_TYPE}_$(getValue $S .serial | sed -e 's/"//g')
+    DEVICE_MODEL=$(getValue $S .model | sed -e 's/"//g')
+    DEVICE_IP_TYPE=$(getValue $S .config_network.type | sed -e 's/"//g')
+
+    CLIENTS=$(getValue $S .num_sta )
+
+    LOAD1=$(getValue $S .sys_stats.loadavg_1 | sed -e 's/"//g' )
+    LOAD5=$(getValue $S .sys_stats.loadavg_5 | sed -e 's/"//g' )
+    LOAD15=$(getValue $S .sys_stats.loadavg_15 | sed -e 's/"//g' )
+
+    STATE=$(getValue $S .state)
+
+    STATUS=3
+    if [ "$STATE" = "1" ]; then
+        STATUS=0
+    elif [ -n "$STATE" ]; then
+        STATUS=1
+    fi
+    echo "$STATUS $CHECK_NAME load1=$LOAD1|load5=$LOAD5|load15=$LOAD15|num_clients=$CLIENTS $DEVICE_NAME ($DEVICE_MODEL/$DEVICE_IP/$DEVICE_IP_TYPE)"
+done
+
+# clean up
+rm -f $TEMPSTATS
+root@filiale42:/usr/lib/check_mk_agent/plugin# cat /usr/local/lib/qgm_check_unifi/unifi_api
 #!/bin/sh
 
 cookie=$(mktemp)
+csrf_token=""
 
-curl_cmd="curl --tlsv1 --silent --cookie ${cookie} --cookie-jar ${cookie} --insecure "
+# Wichtig: --http1.1, weil UniFi OS /proxy/* mit HTTP/2 und POST-Body Probleme macht
+curl_cmd="curl --http1.1 --tlsv1 --silent --insecure --cookie ${cookie} --cookie-jar ${cookie} "
 
 named_args_to_payload() {
     payload=""
@@ -22,7 +99,7 @@ unifi_requires() {
         echo ""
         echo "export username=ubnt"
         echo "export password=ubnt"
-        echo "export baseurl=https://localhost:8443"
+        echo "export baseurl=https://localhost"
         echo "export site=default"
         echo ""
         return
@@ -30,13 +107,25 @@ unifi_requires() {
 }
 
 unifi_login() {
-    # authenticate against unifi controller
-    ${curl_cmd} --data "{\"username\":\"$username\", \"password\":\"$password\"}" $baseurl/api/login
+    local response
+    response=$(${curl_cmd} -i -X POST \
+        -H "Content-Type: application/json" \
+        --data "{\"username\":\"$username\", \"password\":\"$password\"}" \
+        $baseurl/api/auth/login)
+
+    # Bevorzugt x-updated-csrf-token, Fallback x-csrf-token
+    csrf_token=$(echo "$response" | grep -i '^x-updated-csrf-token:' | awk '{print $2}' | tr -d '\r')
+    [ -z "$csrf_token" ] && csrf_token=$(echo "$response" | grep -i '^x-csrf-token:' | awk '{print $2}' | tr -d '\r')
+
+    if [ -z "$csrf_token" ]; then
+        echo "Error: Login failed or no CSRF token received" >&2
+        return 1
+    fi
+    return 0
 }
 
 unifi_logout() {
-    # logout
-    ${curl_cmd} $baseurl/logout
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" $baseurl/api/auth/logout > /dev/null 2>&1
 }
 
 unifi_api() {
@@ -50,7 +139,13 @@ unifi_api() {
     [ "${uri:0:1}" != "/" ] && uri="/$uri"
     json="$@"
     [ "$json" = "" ] && json="{}"
-    ${curl_cmd} --data "$json" $baseurl/api/s/$site$uri
+
+    # Wichtig: Präfix /proxy/network vor /api/s/<site>
+    ${curl_cmd} -X POST \
+        -H "x-csrf-token: $csrf_token" \
+        -H "Content-Type: application/json" \
+        --data "$json" \
+        $baseurl/proxy/network/api/s/$site$uri
 }
 
 # cmd/stamgr
@@ -65,7 +160,9 @@ unifi_authorize_guest() {
     minutes=$2
     other_payload=`named_args_to_payload "$@"`
 
-    ${curl_cmd} --data "{\"cmd\":\"authorize-guest\", \"mac\":\"${mac}\", \"minutes\":${minutes}${other_payload}}" $baseurl/api/s/$site/cmd/stamgr
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"cmd\":\"authorize-guest\", \"mac\":\"${mac}\", \"minutes\":${minutes}${other_payload}}" \
+        $baseurl/proxy/network/api/s/$site/cmd/stamgr
 }
 
 # cmd/stamgr
@@ -78,7 +175,9 @@ unifi_unauthorize_guest() {
 
     mac=$1
 
-    ${curl_cmd} --data "{\"cmd\":\"unauthorize-guest\", \"mac\":\"${mac}\"}" $baseurl/api/s/$site/cmd/stamgr
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"cmd\":\"unauthorize-guest\", \"mac\":\"${mac}\"}" \
+        $baseurl/proxy/network/api/s/$site/cmd/stamgr
 }
 
 # cmd/stamgr
@@ -91,7 +190,9 @@ unifi_reconnect_sta() {
 
     mac=$1
 
-    ${curl_cmd} --data "{\"cmd\":\"kick-sta\", \"mac\":\"${mac}\"}" $baseurl/api/s/$site/cmd/stamgr
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"cmd\":\"kick-sta\", \"mac\":\"${mac}\"}" \
+        $baseurl/proxy/network/api/s/$site/cmd/stamgr
 }
 
 # cmd/stamgr
@@ -104,26 +205,27 @@ unifi_block_sta() {
 
     mac=$1
 
-    ${curl_cmd} --data "{\"cmd\":\"block-sta\", \"mac\":\"${mac}\"}" $baseurl/api/s/$site/cmd/stamgr
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"cmd\":\"block-sta\", \"mac\":\"${mac}\"}" \
+        $baseurl/proxy/network/api/s/$site/cmd/stamgr
 }
 
 unifi_backup() {
     if [ "$1" = "" ]; then
-        output=unifi-backup.unf # or `date +%Y%m%d`.unf
+        output=unifi-backup.unf
     else
         output=$1
     fi
 
-    # ask controller to do a backup, response contains the path to the backup file
-    path=`$curl_cmd --data "{\"cmd\":\"backup\"}" $baseurl/api/s/$site/cmd/backup | sed -n 's/.*\(\/dl.*unf\).*/\1/p'`
+    path=`$curl_cmd -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"cmd\":\"backup\"}" \
+        $baseurl/proxy/network/api/s/$site/cmd/backup | sed -n 's/.*\(\/dl.*unf\).*/\1/p'`
 
-    # download the backup to the destinated output file
     $curl_cmd $baseurl$path -o $output
 }
 
 # cmd/hotspot
 # create-voucher(expires, n, [note=notes, up=kbps, down=kbps, bytes=MB])
-# @returns create_time
 unifi_create_voucher() {
     if [ $# -lt 2 ] ; then
         echo "Usage: $0 <minutes> <n> [note=notes] [up=kbps] [down=kbps] [bytes=MB]"
@@ -132,11 +234,15 @@ unifi_create_voucher() {
     minutes=$1
     n=$2
     other_payload=`named_args_to_payload "$@"`
-    token=`${curl_cmd} --data "{\"cmd\":\"create-voucher\",\"expire\":${minutes},\"n\":$n ${other_payload}}" $baseurl/api/s/$site/cmd/hotspot \
+    token=`${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"cmd\":\"create-voucher\",\"expire\":${minutes},\"n\":$n ${other_payload}}" \
+        $baseurl/proxy/network/api/s/$site/cmd/hotspot \
         | sed -e 's/.*"create_time"\s*:\s*\([0-9]\+\).*/\1/'`
     echo "token=$token"
     if [ "$token" != "" ] ; then
-        ${curl_cmd} --data "{\"create_time\":${token}}" $baseurl/api/s/$site/stat/voucher
+        ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+            --data "{\"create_time\":${token}}" \
+            $baseurl/proxy/network/api/s/$site/stat/voucher
     fi
 }
 
@@ -150,8 +256,9 @@ unifi_get_vouchers() {
     fi
     token=$1
     [ "$token" != "" ] && other_payload="\"create_time\":${token}"
-    ${curl_cmd} --data "{${other_payload}}" $baseurl/api/s/$site/stat/voucher
-    echo ${curl_cmd} --data "{${other_payload}}" $baseurl/api/s/$site/stat/voucher
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{${other_payload}}" \
+        $baseurl/proxy/network/api/s/$site/stat/voucher
 }
 
 # delete-voucher(id)
@@ -161,41 +268,51 @@ unifi_delete_voucher() {
         return
     fi
     id=$1
-    ${curl_cmd} --data "{\"cmd\":\"delete-voucher\",\"_id\":\"${id}\"}" $baseurl/api/s/$site/cmd/hotspot
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"cmd\":\"delete-voucher\",\"_id\":\"${id}\"}" \
+        $baseurl/proxy/network/api/s/$site/cmd/hotspot
 }
 
 # stat/sta
 unifi_list_sta() {
-    ${curl_cmd} --data "{}" $baseurl/api/s/$site/stat/sta
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{}" \
+        $baseurl/proxy/network/api/s/$site/stat/sta
 }
 
 # upgrade device to the given firmware
 unifi_upgrade_external() {
     if [ $# -lt 2 ] ; then
-	echo "Usage: $0 <mac> <firmware_url>"
-	return
+        echo "Usage: $0 <mac> <firmware_url>"
+        return
     fi
 
     mac=$1
     firmware_url=$2
 
-    ${curl_cmd} --data "{\"url\":\"${firmware_url}\", \"mac\":\"${mac}\"}" $baseurl/api/s/$site/cmd/devmgr/upgrade-external
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"url\":\"${firmware_url}\", \"mac\":\"${mac}\"}" \
+        $baseurl/proxy/network/api/s/$site/cmd/devmgr/upgrade-external
 }
 
 # press upgrade button
 unifi_upgrade() {
     if [ $# -lt 1 ] ; then
-	echo "Usage: $0 <mac>"
-	return
+        echo "Usage: $0 <mac>"
+        return
     fi
 
     mac=$1
 
-    ${curl_cmd} --data "{\"mac\":\"${mac}\"}" $baseurl/api/s/$site/cmd/devmgr/upgrade
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{\"mac\":\"${mac}\"}" \
+        $baseurl/proxy/network/api/s/$site/cmd/devmgr/upgrade
 }
 
 unifi_list_devices() {
-    ${curl_cmd} --data "{}" $baseurl/api/s/$site/stat/device
+    ${curl_cmd} -X POST -H "x-csrf-token: $csrf_token" \
+        --data "{}" \
+        $baseurl/proxy/network/api/s/$site/stat/device
 }
 
 unifi_requires
